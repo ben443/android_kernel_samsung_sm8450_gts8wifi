@@ -76,16 +76,16 @@ jobs:
           free -h
           swapon --show
 
-      - name: Print tool versions
-        run: |
-          set -euxo pipefail
-          uname -a
-          nproc
-          clang --version
-          ld.lld --version
-          aarch64-linux-gnu-as --version | head -n 1
-          arm-linux-gnueabi-as --version | head -n 1
-          make --version | head -n 1
+    #  - name: Print tool versions
+     #   run: |
+      #    set -euxo pipefail
+       #   uname -a
+        #  nproc
+         # clang --version
+         # ld.lld --version
+          #aarch64-linux-gnu-as --version | head -n 1
+          #arm-linux-gnueabi-as --version | head -n 1
+          #make --version | head -n 1
 
       - name: Configure kernel
         run: |
