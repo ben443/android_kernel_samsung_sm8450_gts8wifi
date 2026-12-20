@@ -1,22 +1,35 @@
-name: Build Kernel
+name: Build NetHunter GKI Kernel (SM8450 gts8wifi)
 
 on:
   workflow_dispatch:
     inputs:
-      defconfig:
-        description: "Kernel defconfig target (e.g. gki_defconfig)"
-        required: false
-        default: "gki_defconfig droidian.config"
+      wifi_mode:
+        description: "External USB WiFi driver mode"
+        type: choice
+        required: true
+        default: modular
+        options:
+          - modular
+          - builtin
+      lto_mode:
+        description: "Clang LTO mode (keep 'thin' to match stock vendor_boot CFI/KMI)"
+        type: choice
+        required: true
+        default: thin
+        options:
+          - thin
+          - none
       extra_make_args:
-        description: "Extra make args (optional)"
+        description: "Extra make arguments (optional)"
+        type: string
         required: false
         default: ""
 
 jobs:
   build:
-    name: Build kernel (built-in only)
+    name: Build GKI 5.10 NetHunter (${{ github.event.inputs.wifi_mode }})
     runs-on: ubuntu-22.04
-    timeout-minutes: 180
+    timeout-minutes: 120
 
     env:
       ARCH: arm64
@@ -25,42 +38,41 @@ jobs:
       LLVM: "1"
       LLVM_IAS: "1"
       CC: clang
-      CLANG_TRIPLE: aarch64-linux-gnu-
       CROSS_COMPILE: aarch64-linux-gnu-
       CROSS_COMPILE_COMPAT: arm-linux-gnueabi-
-      KCFLAGS: -Wno-error
-      # Cap parallel jobs to prevent memory exhaustion
-      MAKEFLAGS: -j2 
+      KCFLAGS: "-D__ANDROID_COMMON_KERNEL__ -Wno-error"
+      WIFI_MODE: ${{ github.event.inputs.wifi_mode || 'modular' }}
+      LTO_MODE: ${{ github.event.inputs.lto_mode || 'thin' }}
 
     steps:
-      - name: Checkout
+      - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install base dependencies
+      - name: Install build dependencies
         run: |
           set -euxo pipefail
           sudo apt-get update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            bc bison build-essential ccache curl dwarves flex git kmod \
-            libelf-dev libncurses-dev libssl-dev lz4 pahole python3 rsync \
-            xz-utils zstd zip
+            bc bison build-essential ccache cpio curl flex git kmod \
+            libelf-dev libncurses-dev libncurses5 libssl-dev lz4 \
+            python3 rsync xz-utils zstd zip \
+            binutils-aarch64-linux-gnu binutils-arm-linux-gnueabi
 
-      - name: Setup Proton-Clang Toolchain
+      - name: Setup Android Clang r416183b toolchain
         run: |
           set -euxo pipefail
-          git clone --depth=1 https://github.com/kdrag0n/proton-clang.git $HOME/proton-clang
-          # Inject the toolchain into the runner's PATH for all subsequent steps
-          echo "$HOME/proton-clang/bin" >> $GITHUB_PATH
+          git clone --depth=1 \
+            https://github.com/crdroidandroid/android_prebuilts_clang_host_linux-x86_clang-r416183b.git \
+            "$HOME/clang-r416183b"
+          echo "$HOME/clang-r416183b/bin" >> "$GITHUB_PATH"
 
       - name: Configure swap space
         run: |
           set -euxo pipefail
-          # Provision additional swap on the runner's ephemeral SSD
-          sudo fallocate -l 12G /mnt/extra-swap
+          sudo fallocate -l 8G /mnt/extra-swap
           sudo chmod 600 /mnt/extra-swap
           sudo mkswap /mnt/extra-swap
           sudo swapon /mnt/extra-swap
-          
           free -h
           swapon --show
 
@@ -68,97 +80,341 @@ jobs:
         run: |
           set -euxo pipefail
           uname -a
-          clang --version || true
-          ld.lld --version || true
-          aarch64-linux-gnu-gcc --version || true
-          arm-linux-gnueabi-gcc --version || true
-          make --version
-
-      - name: Resolve defconfig
-        id: cfg
-        run: |
-          set -euxo pipefail
-          DEFCONFIG="${{ github.event.inputs.defconfig }}"
-          if [ -z "${DEFCONFIG}" ]; then
-            DEFCONFIG="gki_defconfig"
-          fi
-          echo "defconfig=${DEFCONFIG}" >> "$GITHUB_OUTPUT"
+          nproc
+          clang --version
+          ld.lld --version
+          aarch64-linux-gnu-as --version | head -n 1
+          arm-linux-gnueabi-as --version | head -n 1
+          make --version | head -n 1
 
       - name: Configure kernel
         run: |
           set -euxo pipefail
+          rm -rf "${OUT_DIR}"
           mkdir -p "${OUT_DIR}"
-          make ARCH=${ARCH} O=${OUT_DIR} "${{ steps.cfg.outputs.defconfig }}"
-          make ARCH=${ARCH} O=${OUT_DIR} olddefconfig
-          cp "${OUT_DIR}/.config" "${OUT_DIR}/config.final"
 
-      - name: Build kernel image
+          BASE_CFG="arch/arm64/configs/waipio-gki_defconfig"
+          NH_CFG="arch/arm64/configs/nethunter_gts8wifi.fragment"
+          WIFI_CFG="arch/arm64/configs/nethunter_wifi_${WIFI_MODE}.fragment"
+
+          test -f "${BASE_CFG}"
+          test -f "${NH_CFG}"
+          test -f "${WIFI_CFG}"
+
+          ARCH=${ARCH} O=${OUT_DIR} \
+            LLVM=${LLVM} LLVM_IAS=${LLVM_IAS} \
+            CC=${CC} CROSS_COMPILE=${CROSS_COMPILE} \
+            CROSS_COMPILE_COMPAT=${CROSS_COMPILE_COMPAT} \
+            ./scripts/kconfig/merge_config.sh -m -O "${OUT_DIR}" \
+            "${BASE_CFG}" "${NH_CFG}" "${WIFI_CFG}"
+
+          if [ "${LTO_MODE}" = "none" ]; then
+            echo "::warning::LTO disabled (lto_mode=none). Note that 'thin' LTO is required to match stock SM8450 vendor_boot CFI/KMI."
+            ./scripts/config --file "${OUT_DIR}/.config" \
+              -d LTO_CLANG_THIN -d LTO_CLANG_FULL -d LTO_CLANG -d CFI_CLANG -e LTO_NONE
+          fi
+
+          make ARCH=${ARCH} O="${OUT_DIR}" \
+            LLVM=${LLVM} LLVM_IAS=${LLVM_IAS} \
+            CC=${CC} CROSS_COMPILE=${CROSS_COMPILE} \
+            CROSS_COMPILE_COMPAT=${CROSS_COMPILE_COMPAT} \
+            olddefconfig
+
+          # Verify critical KMI & NetHunter config options
+          grep -q '^CONFIG_MODVERSIONS=y$' "${OUT_DIR}/.config"
+          grep -q '^# CONFIG_SYSVIPC is not set$' "${OUT_DIR}/.config"
+          grep -q '^CONFIG_MAC80211=[ym]$' "${OUT_DIR}/.config"
+          grep -q '^CONFIG_MT76x2U=[ym]$' "${OUT_DIR}/.config"
+          grep -q '^CONFIG_ATH9K_HTC=[ym]$' "${OUT_DIR}/.config"
+          grep -q '^CONFIG_RT2800USB=[ym]$' "${OUT_DIR}/.config"
+          grep -q '^CONFIG_RTL8XXXU=[ym]$' "${OUT_DIR}/.config"
+          grep -q '^CONFIG_USB_CONFIGFS_F_HID=y$' "${OUT_DIR}/.config"
+          grep -q '^CONFIG_CFG80211=' "${OUT_DIR}/.config"
+          echo "Configuration verified successfully (wifi_mode=${WIFI_MODE}, lto_mode=${LTO_MODE})."
+
+      - name: Build kernel Image and modules
         run: |
           set -euxo pipefail
           EXTRA_ARGS="${{ github.event.inputs.extra_make_args }}"
-          make ARCH=${ARCH} O=${OUT_DIR} \
+          # Intentionally build Image and modules only (no dtbs — stock vendor_boot.img supplies DTBs)
+          make -j"$(nproc)" ARCH=${ARCH} O="${OUT_DIR}" \
             LLVM=${LLVM} LLVM_IAS=${LLVM_IAS} \
-            CC=${CC} CLANG_TRIPLE=${CLANG_TRIPLE} \
-            CROSS_COMPILE=${CROSS_COMPILE} CROSS_COMPILE_COMPAT=${CROSS_COMPILE_COMPAT} \
+            CC=${CC} CROSS_COMPILE=${CROSS_COMPILE} \
+            CROSS_COMPILE_COMPAT=${CROSS_COMPILE_COMPAT} \
             KCFLAGS="${KCFLAGS}" \
             ${EXTRA_ARGS} \
-            Image dtbs
+            Image modules
 
-      - name: Build kernel modules
+      - name: Install stripped modules
         run: |
           set -euxo pipefail
-          EXTRA_ARGS="${{ github.event.inputs.extra_make_args }}"
-          make ARCH=${ARCH} O=${OUT_DIR} \
+          rm -rf "${OUT_DIR}/modules_install"
+          make ARCH=${ARCH} O="${OUT_DIR}" \
             LLVM=${LLVM} LLVM_IAS=${LLVM_IAS} \
-            CC=${CC} CLANG_TRIPLE=${CLANG_TRIPLE} \
-            CROSS_COMPILE=${CROSS_COMPILE} CROSS_COMPILE_COMPAT=${CROSS_COMPILE_COMPAT} \
-            KCFLAGS="${KCFLAGS}" \
-            ${EXTRA_ARGS} \
-            modules
+            CC=${CC} CROSS_COMPILE=${CROSS_COMPILE} \
+            CROSS_COMPILE_COMPAT=${CROSS_COMPILE_COMPAT} \
+            INSTALL_MOD_PATH="$(pwd)/${OUT_DIR}/modules_install" \
+            INSTALL_MOD_STRIP=1 \
+            modules_install
 
-      - name: Collect artifacts
+      - name: Package AnyKernel3 zip, Magisk WiFi module zip, and artifacts
         shell: bash
         run: |
           set -euxo pipefail
           rm -rf artifacts
-          mkdir -p artifacts/kernel artifacts/meta
+          mkdir -p artifacts/meta
 
-          # Copy kernel image
-          cp -v "${OUT_DIR}/arch/arm64/boot/Image" artifacts/kernel/ || true
-          cp -v "${OUT_DIR}/arch/arm64/boot/Image.gz" artifacts/kernel/ || true
-          cp -v "${OUT_DIR}/arch/arm64/boot/Image.gz-dtb" artifacts/kernel/ || true
+          KREL="$(cat "${OUT_DIR}/include/config/kernel.release")"
+          cp -v "${OUT_DIR}/arch/arm64/boot/Image" artifacts/Image
+          cp -v "${OUT_DIR}/.config" artifacts/meta/config
+          cp -v "${OUT_DIR}/Module.symvers" artifacts/meta/ 2>/dev/null || true
 
-          # Copy device trees
-          mkdir -p artifacts/kernel/dtb
-          cp -v "${OUT_DIR}/arch/arm64/boot/dts"/*.dtb artifacts/kernel/dtb/ 2>/dev/null || true
-          cp -v "${OUT_DIR}/arch/arm64/boot/dts/qcom"/*.dtb artifacts/kernel/dtb/ 2>/dev/null || true
+          # --- 1. AnyKernel3 flashable zip (Image only; preserves stock vendor_boot & ramdisk) ---
+          AK3_DIR="$(mktemp -d)"
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git "${AK3_DIR}"
+          cp -v "${OUT_DIR}/arch/arm64/boot/Image" "${AK3_DIR}/Image"
+          cat > "${AK3_DIR}/anykernel.sh" << EOF
+          ### AnyKernel3 Ramdisk Mod Script
+          ## osm0sis @ xda-developers
 
-          # Copy all kernel modules (.ko files)
-          shopt -s globstar nullglob
-          KOS=( ${OUT_DIR}/**/*.ko )
-          if (( ${#KOS[@]} > 0 )); then
-            mkdir -p artifacts/kernel/modules
-            cp -v "${KOS[@]}" artifacts/kernel/modules/
+          ### AnyKernel setup
+          properties() { '
+          kernel.string=NetHunter GKI 5.10 (SM8450 gts8wifi - ${WIFI_MODE})
+          do.devicecheck=0
+          do.modules=0
+          do.systemless=1
+          do.cleanup=1
+          do.cleanuponabort=0
+          device.name1=gts8wifi
+          device.name2=SM-X700
+          device.name3=gts8uwifi
+          device.name4=gts8pwifi
+          device.name5=
+          supported.versions=
+          supported.patchlevels=
+          supported.vendorpatchlevels=
+          '; }
+
+          ### AnyKernel install
+          # boot shell variables (auto-detect partition, slot, compression, vbmeta)
+          BLOCK=auto;
+          IS_SLOT_DEVICE=auto;
+          RAMDISK_COMPRESSION=auto;
+          PATCH_VBMETA_FLAG=auto;
+
+          . tools/ak3-core.sh;
+
+          # Replace kernel Image only; leave ramdisk and vendor_boot untouched
+          split_boot;
+          flash_boot;
+          EOF
+          (cd "${AK3_DIR}" && zip -r9 "${OLDPWD}/artifacts/AnyKernel3-gts8wifi-nethunter-${WIFI_MODE}.zip" . -x '.git/*' 'README.md' '*placeholder')
+          rm -rf "${AK3_DIR}"
+
+          # --- 2. Collect all .ko modules & build Magisk/KernelSU zip (excluding cfg80211.ko) ---
+          mapfile -t ALL_KOS < <(find "${OUT_DIR}/modules_install" -type f -name '*.ko' | sort)
+          if (( ${#ALL_KOS[@]} > 0 )); then
+            mkdir -p artifacts/modules-all
+            for ko in "${ALL_KOS[@]}"; do
+              cp -v "${ko}" artifacts/modules-all/
+            done
+
+            MAGISK_DIR="$(mktemp -d)"
+            mkdir -p "${MAGISK_DIR}/META-INF/com/google/android" \
+                     "${MAGISK_DIR}/modules" \
+                     "${MAGISK_DIR}/system/bin"
+
+            for ko in "${ALL_KOS[@]}"; do
+              base="$(basename "${ko}")"
+              # Never deploy custom cfg80211.ko — stock vendor_dlkm supplies cfg80211.ko for internal WiFi
+              if [ "${base}" = "cfg80211.ko" ]; then
+                echo "Excluding cfg80211.ko from Magisk module zip (preserves stock internal WiFi)."
+                continue
+              fi
+              cp -v "${ko}" "${MAGISK_DIR}/modules/${base}"
+            done
+
+            cat > "${MAGISK_DIR}/META-INF/com/google/android/updater-script" << 'EOF'
+          #MAGISK
+          EOF
+
+            cat > "${MAGISK_DIR}/META-INF/com/google/android/update-binary" << 'EOF'
+          #!/sbin/sh
+          umask 022
+          ui_print() { echo "$1"; }
+
+          require_new_magisk() {
+            ui_print "*******************************"
+            ui_print " Please install Magisk v20.4+! "
+            ui_print "*******************************"
+            exit 1
+          }
+
+          OUTFD=$2
+          ZIPFILE=$3
+
+          mount /data 2>/dev/null
+          [ -f /data/adb/magisk/util_functions.sh ] || require_new_magisk
+          . /data/adb/magisk/util_functions.sh
+          [ $MAGISK_VER_CODE -lt 20400 ] && require_new_magisk
+
+          install_module
+          exit 0
+          EOF
+            chmod 755 "${MAGISK_DIR}/META-INF/com/google/android/update-binary"
+
+            cat > "${MAGISK_DIR}/module.prop" << EOF
+          id=gts8wifi-nethunter-wifi
+          name=SM8450 gts8wifi NetHunter USB WiFi Modules
+          version=1.0
+          versionCode=1
+          author=ben443
+          description=External USB WiFi, BT USB, and RTL-SDR kernel modules for ${KREL} (excludes cfg80211.ko to preserve stock internal WiFi).
+          EOF
+
+            cat > "${MAGISK_DIR}/service.sh" << 'EOF'
+          #!/system/bin/sh
+          MODDIR="${0%/*}"
+          LOG="/data/local/tmp/nh-wifi-modules.log"
+          KMOD_DIR="$MODDIR/modules"
+
+          exec >> "$LOG" 2>&1
+          echo "=== $(date) Loading NetHunter USB WiFi modules from $KMOD_DIR ==="
+
+          # Wait for Android boot completion
+          while [ "$(getprop sys.boot_completed)" != "1" ]; do
+            sleep 2
+          done
+          sleep 5
+
+          load_ko() {
+            local name="$1"
+            local path="$KMOD_DIR/$name"
+            [ -f "$path" ] || return 0
+            local modname="${name%.ko}"
+            modname="${modname//-/_}"
+            if grep -q "^${modname} " /proc/modules 2>/dev/null; then
+              return 0
+            fi
+            insmod "$path" 2>/dev/null || insmod -f "$path" 2>/dev/null || echo "WARN: failed to load $name"
+          }
+
+          # Load core dependencies in order (never load custom cfg80211.ko)
+          for dep in \
+            crc-itu-t.ko \
+            libarc4.ko \
+            mac80211.ko \
+            mt76.ko \
+            mt76-usb.ko \
+            mt76x02-lib.ko \
+            mt76x02-usb.ko \
+            mt76x0-common.ko \
+            mt76x2-common.ko \
+            mt7615-common.ko \
+            mt7663-usb-sdio-common.ko \
+            ath.ko \
+            ath9k_hw.ko \
+            ath9k_common.ko \
+            ath6kl_core.ko \
+            ath10k_core.ko \
+            rt2x00lib.ko \
+            rt2x00usb.ko \
+            rt2800lib.ko \
+            rtlwifi.ko \
+            rtl_usb.ko \
+            rtl8192c-common.ko \
+            eeprom_93cx6.ko \
+            lib80211.ko \
+            lib80211_crypt_wep.ko \
+            lib80211_crypt_ccmp.ko \
+            usbnet.ko \
+            rndis_host.ko \
+            btbcm.ko \
+            btintel.ko \
+            btrtl.ko \
+            btusb.ko \
+            dvb-core.ko \
+            dvb-usb-v2.ko \
+            rtl2830.ko \
+            rtl2832.ko; do
+            load_ko "$dep"
+          done
+
+          # Load remaining leaf driver modules
+          for ko in "$KMOD_DIR"/*.ko; do
+            [ -f "$ko" ] || continue
+            base="$(basename "$ko")"
+            [ "$base" = "cfg80211.ko" ] && continue
+            load_ko "$base"
+          done
+
+          echo "=== Done loading modules ==="
+          EOF
+            chmod 755 "${MAGISK_DIR}/service.sh"
+
+            cat > "${MAGISK_DIR}/system/bin/nh-load-wifi" << 'EOF'
+          #!/system/bin/sh
+          KMOD_DIR="/data/adb/modules/gts8wifi-nethunter-wifi/modules"
+          LOG="/data/local/tmp/nh-wifi-modules.log"
+
+          if [ ! -d "$KMOD_DIR" ]; then
+            echo "Module directory not found: $KMOD_DIR"
+            exit 1
           fi
 
-          # Copy build metadata
-          cp -v "${OUT_DIR}/System.map" artifacts/meta/ 2>/dev/null || true
-          cp -v "${OUT_DIR}/Module.symvers" artifacts/meta/ 2>/dev/null || true
-          cp -v "${OUT_DIR}/.config" artifacts/meta/config || true
+          case "${1:-status}" in
+            status|list)
+              echo "=== Available modules ==="
+              ls -1 "$KMOD_DIR"
+              echo "=== Loaded wireless modules ==="
+              grep -E '^(cfg80211|mac80211|mt76|ath|rt2|rt73|rtl|r8188|r8712|zd1211|rndis_wlan|btusb|dvb_usb_rtl28xxu) ' /proc/modules || true
+              ;;
+            log)
+              cat "$LOG" 2>/dev/null || echo "No log yet at $LOG"
+              ;;
+            all)
+              /data/adb/modules/gts8wifi-nethunter-wifi/service.sh
+              echo "Triggered module load; check $LOG"
+              ;;
+            *)
+              TARGET="$1"
+              case "$TARGET" in
+                *.ko) ;;
+                *) TARGET="${TARGET}.ko" ;;
+              esac
+              if [ ! -f "$KMOD_DIR/$TARGET" ]; then
+                echo "Module not found: $KMOD_DIR/$TARGET"
+                exit 1
+              fi
+              insmod "$KMOD_DIR/$TARGET" || insmod -f "$KMOD_DIR/$TARGET"
+              ;;
+          esac
+          EOF
+            chmod 755 "${MAGISK_DIR}/system/bin/nh-load-wifi"
 
-          # Generate build manifest
+            (cd "${MAGISK_DIR}" && zip -r9 "${OLDPWD}/artifacts/Magisk-gts8wifi-nethunter-wifi-modules.zip" .)
+            rm -rf "${MAGISK_DIR}"
+          fi
+
           {
-            echo "Repo: $GITHUB_REPOSITORY"
-            echo "SHA: $GITHUB_SHA"
-            echo "Ref: $GITHUB_REF"
-            echo "Defconfig: ${{ steps.cfg.outputs.defconfig }}"
+            echo "Repo: ${GITHUB_REPOSITORY}"
+            echo "SHA: ${GITHUB_SHA}"
+            echo "Ref: ${GITHUB_REF}"
+            echo "Kernel release: ${KREL}"
+            echo "WiFi mode: ${WIFI_MODE}"
+            echo "LTO mode: ${LTO_MODE}"
+            echo "Toolchain: clang-r416183b"
+            echo "Module count: ${#ALL_KOS[@]}"
             echo "Build time (UTC): $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo ""
+            echo "Note: Do NOT flash a custom vendor_boot.img — this build preserves GKI 5.10 KMI"
+            echo "      so Samsung's stock vendor_boot.img and vendor_dlkm modules remain compatible."
           } > artifacts/meta/build-manifest.txt
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: kernel-build-${{ github.run_number }}-${{ github.sha }}
+          name: gts8wifi-nethunter-${{ github.event.inputs.wifi_mode || 'modular' }}-${{ github.run_number }}
           path: artifacts/
           if-no-files-found: error
           compression-level: 6
