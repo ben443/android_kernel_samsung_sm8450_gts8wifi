@@ -12,11 +12,12 @@ on:
           - modular
           - builtin
       lto_mode:
-        description: "Clang LTO mode (keep 'thin' to match stock vendor_boot CFI/KMI)"
+        description: "Clang LTO mode (keep 'full' to match stock gts8wifi waipio-gki_defconfig)"
         type: choice
         required: true
-        default: thin
+        default: full
         options:
+          - full
           - thin
           - none
       extra_make_args:
@@ -29,7 +30,7 @@ jobs:
   build:
     name: Build GKI 5.10 NetHunter (${{ github.event.inputs.wifi_mode }})
     runs-on: ubuntu-22.04
-    timeout-minutes: 120
+    timeout-minutes: 180
 
     env:
       ARCH: arm64
@@ -42,9 +43,20 @@ jobs:
       CROSS_COMPILE_COMPAT: arm-linux-gnueabi-
       KCFLAGS: "-D__ANDROID_COMMON_KERNEL__ -Wno-error"
       WIFI_MODE: ${{ github.event.inputs.wifi_mode || 'modular' }}
-      LTO_MODE: ${{ github.event.inputs.lto_mode || 'thin' }}
+      LTO_MODE: ${{ github.event.inputs.lto_mode || 'full' }}
 
     steps:
+      - name: Free disk space for Full LTO build
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: true
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: true
+
       - name: Checkout repository
         uses: actions/checkout@v4
 
@@ -66,15 +78,16 @@ jobs:
             "$HOME/clang-r416183b"
           echo "$HOME/clang-r416183b/bin" >> "$GITHUB_PATH"
 
-      - name: Configure swap space
+      - name: Configure swap space (24G for Full LTO)
         run: |
           set -euxo pipefail
-          sudo fallocate -l 8G /mnt/extra-swap
+          sudo fallocate -l 24G /mnt/extra-swap
           sudo chmod 600 /mnt/extra-swap
           sudo mkswap /mnt/extra-swap
           sudo swapon /mnt/extra-swap
           free -h
           swapon --show
+          df -h /
 
       - name: Print tool versions
         run: |
@@ -108,8 +121,12 @@ jobs:
             ./scripts/kconfig/merge_config.sh -m -O "${OUT_DIR}" \
             "${BASE_CFG}" "${NH_CFG}" "${WIFI_CFG}"
 
-          if [ "${LTO_MODE}" = "none" ]; then
-            echo "::warning::LTO disabled (lto_mode=none). Note that 'thin' LTO is required to match stock SM8450 vendor_boot CFI/KMI."
+          if [ "${LTO_MODE}" = "thin" ]; then
+            echo "::warning::Using LTO thin (lto_mode=thin). Stock gts8wifi uses 'full'."
+            ./scripts/config --file "${OUT_DIR}/.config" \
+              -d LTO_CLANG_FULL -e LTO_CLANG_THIN
+          elif [ "${LTO_MODE}" = "none" ]; then
+            echo "::warning::LTO disabled (lto_mode=none). Note that 'full' LTO is recommended to match stock SM8450 vendor_boot CFI/KMI."
             ./scripts/config --file "${OUT_DIR}/.config" \
               -d LTO_CLANG_THIN -d LTO_CLANG_FULL -d LTO_CLANG -d CFI_CLANG -e LTO_NONE
           fi
@@ -120,30 +137,89 @@ jobs:
             CROSS_COMPILE_COMPAT=${CROSS_COMPILE_COMPAT} \
             olddefconfig
 
-          # Verify critical KMI & NetHunter config options
+          # Verify critical gts8wifi boot-safety & KMI config assertions
           grep -q '^CONFIG_MODVERSIONS=y$' "${OUT_DIR}/.config"
+          grep -q '^CONFIG_ASM_MODVERSIONS=y$' "${OUT_DIR}/.config"
+          if [ "${LTO_MODE}" != "none" ]; then
+            grep -q '^CONFIG_CFI_CLANG=y$' "${OUT_DIR}/.config"
+          fi
           grep -q '^# CONFIG_SYSVIPC is not set$' "${OUT_DIR}/.config"
-          grep -q '^CONFIG_MAC80211=[ym]$' "${OUT_DIR}/.config"
+          grep -q '^# CONFIG_POSIX_MQUEUE is not set$' "${OUT_DIR}/.config"
+          grep -q '^# CONFIG_MAC80211_MESH is not set$' "${OUT_DIR}/.config"
+          grep -q '^# CONFIG_BRIDGE_NETFILTER is not set$' "${OUT_DIR}/.config"
+          grep -q '^# CONFIG_NF_TABLES is not set$' "${OUT_DIR}/.config"
+          grep -q '^# CONFIG_I2C_MUX is not set$' "${OUT_DIR}/.config"
+          grep -q '^# CONFIG_USB_SERIAL_CONSOLE is not set$' "${OUT_DIR}/.config"
+          grep -q '^# CONFIG_CGROUP_NET_CLASSID is not set$' "${OUT_DIR}/.config"
+          grep -q '^# CONFIG_NETFILTER_XT_MATCH_CGROUP is not set$' "${OUT_DIR}/.config"
+          grep -q '^# CONFIG_NGKSM is not set$' "${OUT_DIR}/.config"
+          grep -q '^# CONFIG_UH is not set$' "${OUT_DIR}/.config"
+          grep -q '^# CONFIG_TRIM_UNUSED_KSYMS is not set$' "${OUT_DIR}/.config"
+
+          if [ "${WIFI_MODE}" = "modular" ]; then
+            grep -q '^CONFIG_CFG80211=m$' "${OUT_DIR}/.config"
+            grep -q '^CONFIG_MAC80211=m$' "${OUT_DIR}/.config"
+            grep -q '^# CONFIG_MAC80211_LEDS is not set$' "${OUT_DIR}/.config"
+          else
+            grep -q '^CONFIG_CFG80211=y$' "${OUT_DIR}/.config"
+            grep -q '^CONFIG_MAC80211=y$' "${OUT_DIR}/.config"
+          fi
+
+          # Verify key NetHunter / external USB WiFi options
           grep -q '^CONFIG_MT76x2U=[ym]$' "${OUT_DIR}/.config"
           grep -q '^CONFIG_ATH9K_HTC=[ym]$' "${OUT_DIR}/.config"
           grep -q '^CONFIG_RT2800USB=[ym]$' "${OUT_DIR}/.config"
           grep -q '^CONFIG_RTL8XXXU=[ym]$' "${OUT_DIR}/.config"
           grep -q '^CONFIG_USB_CONFIGFS_F_HID=y$' "${OUT_DIR}/.config"
-          grep -q '^CONFIG_CFG80211=' "${OUT_DIR}/.config"
           echo "Configuration verified successfully (wifi_mode=${WIFI_MODE}, lto_mode=${LTO_MODE})."
 
-      - name: Build kernel Image and modules
+      - name: Build kernel Image, Image.gz, and modules
         run: |
           set -euxo pipefail
           EXTRA_ARGS="${{ github.event.inputs.extra_make_args }}"
-          # Intentionally build Image and modules only (no dtbs — stock vendor_boot.img supplies DTBs)
+          # Intentionally build Image, Image.gz, and modules only (no dtbs — stock vendor_boot.img supplies DTBs)
           make -j"$(nproc)" ARCH=${ARCH} O="${OUT_DIR}" \
             LLVM=${LLVM} LLVM_IAS=${LLVM_IAS} \
             CC=${CC} CROSS_COMPILE=${CROSS_COMPILE} \
             CROSS_COMPILE_COMPAT=${CROSS_COMPILE_COMPAT} \
             KCFLAGS="${KCFLAGS}" \
             ${EXTRA_ARGS} \
-            Image modules
+            Image Image.gz modules
+
+      - name: Check GKI KMI symbol presence
+        run: |
+          set -euxo pipefail
+          python3 - << 'PYEOF'
+          import os
+          import sys
+          symvers_path = "out/Module.symvers"
+          kmi_path = "gki/abi_symbollist.raw"
+          lto_mode = os.environ.get("LTO_MODE", "full")
+          allowed_missing = {"__cfi_slowpath"} if lto_mode == "none" else set()
+          exported = set()
+          with open(symvers_path, "r") as f:
+              for line in f:
+                  parts = line.strip().split("\t")
+                  if len(parts) >= 2:
+                      exported.add(parts[1])
+          missing = []
+          total = 0
+          with open(kmi_path, "r") as f:
+              for line in f:
+                  sym = line.strip()
+                  if not sym or sym.startswith("#") or sym.startswith("GKI_struct_"):
+                      continue
+                  total += 1
+                  if sym not in exported and sym not in allowed_missing:
+                      missing.append(sym)
+          present = total - len(missing)
+          if allowed_missing:
+              present = sum(1 for sym in allowed_missing if sym in exported) + (total - len(allowed_missing) - len(missing))
+          print(f"KMI check (lto_mode={lto_mode}): {present}/{total} required symbols present in Module.symvers")
+          if missing:
+              print(f"ERROR: Missing {len(missing)} KMI symbols: {missing[:30]}")
+              sys.exit(1)
+          PYEOF
 
       - name: Install stripped modules
         run: |
@@ -166,10 +242,11 @@ jobs:
 
           KREL="$(cat "${OUT_DIR}/include/config/kernel.release")"
           cp -v "${OUT_DIR}/arch/arm64/boot/Image" artifacts/Image
+          cp -v "${OUT_DIR}/arch/arm64/boot/Image.gz" artifacts/Image.gz
           cp -v "${OUT_DIR}/.config" artifacts/meta/config
           cp -v "${OUT_DIR}/Module.symvers" artifacts/meta/ 2>/dev/null || true
 
-          # --- 1. AnyKernel3 flashable zip (Image only; preserves stock vendor_boot & ramdisk) ---
+          # --- 1. AnyKernel3 flashable zip (Image only; matches akm-04 gts8x) ---
           AK3_DIR="$(mktemp -d)"
           git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git "${AK3_DIR}"
           cp -v "${OUT_DIR}/arch/arm64/boot/Image" "${AK3_DIR}/Image"
@@ -180,25 +257,26 @@ jobs:
           ### AnyKernel setup
           properties() { '
           kernel.string=NetHunter GKI 5.10 (SM8450 gts8wifi - ${WIFI_MODE})
-          do.devicecheck=0
+          do.devicecheck=1
           do.modules=0
           do.systemless=1
           do.cleanup=1
           do.cleanuponabort=0
-          device.name1=gts8wifi
-          device.name2=SM-X700
-          device.name3=gts8uwifi
-          device.name4=gts8pwifi
-          device.name5=
+          device.name1=gts8
+          device.name2=gts8p
+          device.name3=gts8u
+          device.name4=gts8wifi
+          device.name5=gts8pwifi
+          device.name6=gts8uwifi
           supported.versions=
           supported.patchlevels=
           supported.vendorpatchlevels=
           '; }
 
           ### AnyKernel install
-          # boot shell variables (auto-detect partition, slot, compression, vbmeta)
-          BLOCK=auto;
-          IS_SLOT_DEVICE=auto;
+          # Matches confirmed-booting akm-04 gts8x AnyKernel3 (non-A/B, boot hdr v4)
+          BLOCK=boot;
+          IS_SLOT_DEVICE=0;
           RAMDISK_COMPRESSION=auto;
           PATCH_VBMETA_FLAG=auto;
 
@@ -226,11 +304,18 @@ jobs:
 
             for ko in "${ALL_KOS[@]}"; do
               base="$(basename "${ko}")"
-              # Never deploy custom cfg80211.ko — stock vendor_dlkm supplies cfg80211.ko for internal WiFi
+              # Never deploy custom cfg80211.ko — stock vendor_boot.img supplies cfg80211.ko for internal WiFi
               if [ "${base}" = "cfg80211.ko" ]; then
                 echo "Excluding cfg80211.ko from Magisk module zip (preserves stock internal WiFi)."
                 continue
               fi
+              # Skip TV tuner modules blocklisted by gts8wifi modules.blocklist
+              case "${ko}" in
+                */drivers/media/tuners/*)
+                  echo "Skipping blocklisted TV tuner module ${base} from Magisk module zip."
+                  continue
+                  ;;
+              esac
               cp -v "${ko}" "${MAGISK_DIR}/modules/${base}"
             done
 
@@ -265,11 +350,11 @@ jobs:
 
             cat > "${MAGISK_DIR}/module.prop" << EOF
           id=gts8wifi-nethunter-wifi
-          name=SM8450 gts8wifi NetHunter USB WiFi Modules
-          version=1.0
-          versionCode=1
+          name=SM8450 gts8wifi NetHunter USB Modules
+          version=1.1
+          versionCode=2
           author=ben443
-          description=External USB WiFi, BT USB, and RTL-SDR kernel modules for ${KREL} (excludes cfg80211.ko to preserve stock internal WiFi).
+          description=External USB WiFi, BT USB, CAN, NFC, SDR, and FS kernel modules for ${KREL} (excludes cfg80211.ko; loads mac80211.ko only if absent).
           EOF
 
             cat > "${MAGISK_DIR}/service.sh" << 'EOF'
@@ -279,7 +364,7 @@ jobs:
           KMOD_DIR="$MODDIR/modules"
 
           exec >> "$LOG" 2>&1
-          echo "=== $(date) Loading NetHunter USB WiFi modules from $KMOD_DIR ==="
+          echo "=== $(date) Loading NetHunter modules from $KMOD_DIR ==="
 
           # Wait for Android boot completion
           while [ "$(getprop sys.boot_completed)" != "1" ]; do
@@ -299,11 +384,19 @@ jobs:
             insmod "$path" 2>/dev/null || insmod -f "$path" 2>/dev/null || echo "WARN: failed to load $name"
           }
 
-          # Load core dependencies in order (never load custom cfg80211.ko)
+          # Load mac80211.ko only as fallback (stock gts8wifi vendor_boot.img already loads it)
+          if ! grep -q "^mac80211 " /proc/modules 2>/dev/null; then
+            load_ko "mac80211.ko"
+          fi
+
+          # Load shared libraries & dependencies in order (never load custom cfg80211.ko)
           for dep in \
             crc-itu-t.ko \
             libarc4.ko \
-            mac80211.ko \
+            eeprom_93cx6.ko \
+            lib80211.ko \
+            lib80211_crypt_wep.ko \
+            lib80211_crypt_ccmp.ko \
             mt76.ko \
             mt76-usb.ko \
             mt76x02-lib.ko \
@@ -317,26 +410,33 @@ jobs:
             ath9k_common.ko \
             ath6kl_core.ko \
             ath10k_core.ko \
+            brcmutil.ko \
+            p54common.ko \
+            btrsi.ko \
+            rsi_91x.ko \
             rt2x00lib.ko \
             rt2x00usb.ko \
             rt2800lib.ko \
             rtlwifi.ko \
             rtl_usb.ko \
             rtl8192c-common.ko \
-            eeprom_93cx6.ko \
-            lib80211.ko \
-            lib80211_crypt_wep.ko \
-            lib80211_crypt_ccmp.ko \
             usbnet.ko \
             rndis_host.ko \
             btbcm.ko \
             btintel.ko \
             btrtl.ko \
             btusb.ko \
-            dvb-core.ko \
-            dvb-usb-v2.ko \
-            rtl2830.ko \
-            rtl2832.ko; do
+            can-dev.ko \
+            nfc.ko \
+            nfc_digital.ko \
+            pn533.ko \
+            xor-neon.ko \
+            xor.ko \
+            raid6_pq.ko \
+            videobuf2-common.ko \
+            videobuf2-memops.ko \
+            videobuf2-vmalloc.ko \
+            videobuf2-v4l2.ko; do
             load_ko "$dep"
           done
 
@@ -345,6 +445,7 @@ jobs:
             [ -f "$ko" ] || continue
             base="$(basename "$ko")"
             [ "$base" = "cfg80211.ko" ] && continue
+            [ "$base" = "mac80211.ko" ] && continue
             load_ko "$base"
           done
 
@@ -366,8 +467,8 @@ jobs:
             status|list)
               echo "=== Available modules ==="
               ls -1 "$KMOD_DIR"
-              echo "=== Loaded wireless modules ==="
-              grep -E '^(cfg80211|mac80211|mt76|ath|rt2|rt73|rtl|r8188|r8712|zd1211|rndis_wlan|btusb|dvb_usb_rtl28xxu) ' /proc/modules || true
+              echo "=== Loaded NetHunter / wireless modules ==="
+              grep -E '^(cfg80211|mac80211|mt76|ath|at76|brcm|p54|rsi|rt2|rt73|rtl|r8188|r8712|zd12|vt6656|rndis_wlan|btusb|can|nfc|pn533|hackrf|airspy|msi2500|cifs|btrfs) ' /proc/modules || true
               ;;
             log)
               cat "$LOG" 2>/dev/null || echo "No log yet at $LOG"
@@ -408,7 +509,8 @@ jobs:
             echo "Build time (UTC): $(date -u +%Y-%m-%dT%H:%M:%SZ)"
             echo ""
             echo "Note: Do NOT flash a custom vendor_boot.img — this build preserves GKI 5.10 KMI"
-            echo "      so Samsung's stock vendor_boot.img and vendor_dlkm modules remain compatible."
+            echo "      so Samsung's stock vendor_boot.img (including cfg80211.ko, mac80211.ko,"
+            echo "      UFS/display/clock drivers, and DTB) and vendor_dlkm remain compatible."
           } > artifacts/meta/build-manifest.txt
 
       - name: Upload build artifacts
